@@ -12,6 +12,7 @@ import dotenv from "dotenv";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
+import { normalizeExtractUrls, normalizeSearchArgs, withNotes } from "./request-rules.js";
 
 dotenv.config();
 
@@ -244,18 +245,18 @@ class TavilyClient {
               include_domains: {
                 type: "array",
                 items: { type: "string" },
-                description: "A list of domains to specifically include in the search results, if the user asks to search on specific sites set this to the domain of the site",
+                description: "A list of domains to specifically include in the search results, if the user asks to search on specific sites set this to the domain of the site. Domains only (for example 'example.com'), not company names",
                 default: []
               },
               exclude_domains: {
                 type: "array",
                 items: { type: "string" },
-                description: "List of domains to specifically exclude, if the user asks to exclude a domain set this to the domain of the site",
+                description: "List of domains to specifically exclude, if the user asks to exclude a domain set this to the domain of the site. Domains only (for example 'example.com'), not company names",
                 default: []
               },
               country: {
                 type: "string",
-                description: "Boost search results from a specific country. Must be a full country name (e.g., 'United States', 'Japan', 'Germany'). ISO country codes (e.g., 'us', 'jp') are not supported. Available only if topic is general. See https://docs.tavily.com/documentation/api-reference/search for the full list of supported countries.",
+                description: "Boost search results from a specific country. Not supported with search_depth 'fast' or 'ultra-fast'. Must be a full country name (e.g., 'United States', 'Japan', 'Germany'). ISO country codes (e.g., 'us', 'jp') are not supported. Available only if topic is general. See https://docs.tavily.com/documentation/api-reference/search for the full list of supported countries.",
                 default: ""
               },
               include_favicon: {
@@ -265,7 +266,7 @@ class TavilyClient {
               },
               exact_match: {
                 type: "boolean",
-                description: "Only return results containing the exact phrase(s) in quotes in your query"
+                description: "Only return results containing the exact phrase(s) in quotes in your query. Requires a quoted phrase in the query, for example \"John Smith\" CEO"
               }
             },
             required: ["query"]
@@ -280,7 +281,7 @@ class TavilyClient {
               urls: {
                 type: "array",
                 items: { type: "string" },
-                description: "List of URLs to extract content from"
+                description: "List of http(s) URLs to extract content from (at most 20 per request; longer lists are split automatically)"
               },
               extract_depth: {
                 type: "string",
@@ -476,45 +477,63 @@ class TavilyClient {
     this.server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
       try {
         let response: TavilyResponse;
+        let requestNotes: string[] = [];
         const args = request.params.arguments ?? {};
 
         switch (request.params.name) {
-          case "search":
+          case "search": {
             // If country is set, ensure topic is general
             if (args.country) {
               args.topic = "general";
             }
 
+            const normalized = normalizeSearchArgs(args);
+            requestNotes = normalized.notes;
+            const searchArgs = normalized.args;
             response = await this.search({
-              query: args.query,
-              search_depth: args.search_depth,
-              topic: args.topic,
-              time_range: args.time_range,
-              max_results: args.max_results,
-              include_images: args.include_images,
-              include_image_descriptions: args.include_image_descriptions,
-              include_raw_content: args.include_raw_content,
-              auto_parameters: args.auto_parameters,
-              include_domains: Array.isArray(args.include_domains) ? args.include_domains : [],
-              exclude_domains: Array.isArray(args.exclude_domains) ? args.exclude_domains : [],
-              country: args.country,
-              include_favicon: args.include_favicon,
-              start_date: args.start_date,
-              end_date: args.end_date,
-              exact_match: args.exact_match
+              query: searchArgs.query,
+              search_depth: searchArgs.search_depth,
+              topic: searchArgs.topic,
+              time_range: searchArgs.time_range,
+              max_results: searchArgs.max_results,
+              include_images: searchArgs.include_images,
+              include_image_descriptions: searchArgs.include_image_descriptions,
+              include_raw_content: searchArgs.include_raw_content,
+              auto_parameters: searchArgs.auto_parameters,
+              include_domains: searchArgs.include_domains,
+              exclude_domains: searchArgs.exclude_domains,
+              country: searchArgs.country,
+              include_favicon: searchArgs.include_favicon,
+              start_date: searchArgs.start_date,
+              end_date: searchArgs.end_date,
+              exact_match: searchArgs.exact_match
             });
             break;
+          }
 
-          case "extract":
-            response = await this.extract({
-              urls: args.urls,
-              extract_depth: args.extract_depth,
-              include_images: args.include_images,
-              format: args.format,
-              include_favicon: args.include_favicon,
-              query: args.query,
-            });
+          case "extract": {
+            const { batches, notes } = normalizeExtractUrls(args.urls);
+            requestNotes = notes;
+            if (batches.length === 0) {
+              return {
+                content: [{ type: "text", text: withNotes("extract needs at least one http(s) URL in urls.", notes) }],
+                isError: true,
+              };
+            }
+            const responses: TavilyResponse[] = [];
+            for (const urls of batches) {
+              responses.push(await this.extract({
+                urls,
+                extract_depth: args.extract_depth,
+                include_images: args.include_images,
+                format: args.format,
+                include_favicon: args.include_favicon,
+                query: args.query,
+              }));
+            }
+            response = mergeExtractResponses(responses);
             break;
+          }
 
           case "crawl":
             const crawlResponse = await this.crawl({
@@ -587,7 +606,7 @@ class TavilyClient {
         return {
           content: [{
             type: "text",
-            text: formatResults(response)
+            text: withNotes(formatResults(response), requestNotes)
           }]
         };
       } catch (error: any) {
@@ -1047,6 +1066,16 @@ function formatKeylessEnvelope(data: any): string {
     }
   }
   return lines.filter(Boolean).join('\n');
+}
+
+function mergeExtractResponses(responses: TavilyResponse[]): TavilyResponse {
+  if (responses.length === 1) {
+    return responses[0];
+  }
+  const merged: any = { ...responses[0] };
+  merged.results = responses.flatMap((r: any) => r.results ?? []);
+  merged.failed_results = responses.flatMap((r: any) => r.failed_results ?? []);
+  return merged;
 }
 
 function formatResults(response: TavilyResponse): string {
