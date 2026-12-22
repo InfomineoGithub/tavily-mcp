@@ -4,5 +4,5 @@ helm:
     value: europe-west1-docker.pkg.dev/brain-prod-450115/brain-mcp-tavily/tavily-mcp
     forcestring: true
   - name: image.tag
-    value: latest@sha256:cca8a5d98f65cd9746f13e6c0ceb6e08cd091540f551107523f139bdaf76b3a8
+    value: latest@sha256:74792e2b23aaf8b2a6bc1356c5900eda9c0ccac33668ef378df7809addec0047
     forcestring: true
